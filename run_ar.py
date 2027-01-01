@@ -37,6 +37,32 @@ def _brackets(img, x1, y1, x2, y2, col, th=1, cl=7):
         cv2.line(img, a, b, col, th, cv2.LINE_AA)
 
 
+def _curved_pass_arc(img, p0, p2, col, throw_type="BULLET"):
+    """Glowing quadratic Bezier pass arc (high for LOB, smooth for TOUCH, laser for BULLET)."""
+    dist = float(np.hypot(p2[0] - p0[0], p2[1] - p0[1]))
+    if dist < 10: return
+    lift = dist * (0.30 if throw_type == "LOB" else (0.18 if throw_type == "TOUCH" else 0.08))
+    p1 = ((p0[0] + p2[0]) / 2.0, min(p0[1], p2[1]) - lift)
+    ts = np.linspace(0.0, 1.0, 28)
+    pts = np.array([[(1 - t)**2 * p0[0] + 2 * (1 - t) * t * p1[0] + t**2 * p2[0],
+                     (1 - t)**2 * p0[1] + 2 * (1 - t) * t * p1[1] + t**2 * p2[1]] for t in ts], dtype=np.int32)
+    ov = img.copy()
+    cv2.polylines(ov, [pts], False, col, 7, cv2.LINE_AA)
+    cv2.addWeighted(ov, 0.25, img, 0.75, 0, img)
+    for k in range(0, len(pts) - 1, 2):
+        cv2.line(img, tuple(pts[k]), tuple(pts[k + 1]), col, 2, cv2.LINE_AA)
+
+
+def _route_trail(img, trail_pts, col):
+    """Fading broadcast comet trail behind the #1 receiver."""
+    n = len(trail_pts)
+    if n < 2: return
+    ov = img.copy()
+    for k in range(1, n):
+        cv2.line(ov, trail_pts[k - 1], trail_pts[k], col, max(1, int(4 * k / n)), cv2.LINE_AA)
+    cv2.addWeighted(ov, 0.50, img, 0.50, 0, img)
+
+
 def analyze_step(fdf, los, elapsed, model, dev, down=1, ytg=10.0, clock=600.0, sdiff=0):
     off, dfn = fdf[fdf["club"] == "Offense"], fdf[fdf["club"] != "Offense"]
     qb = off[off["position"] == "QB"]
@@ -118,7 +144,7 @@ def analyze_step(fdf, los, elapsed, model, dev, down=1, ytg=10.0, clock=600.0, s
         ttype = "LOB" if (air >= 18 or (air >= 12 and sadv >= 1)) else ("BULLET" if (sep < 2.8 or air <= 12 or blitz) else "TOUCH")
         act = "HOT ROUTE!" if (db_y and abs(ry - db_y) <= 12 and air <= 14) else ("QUICK THROW!" if (blitz and air <= 10 and sep >= 2) else ("HOLD FOR DEEP!" if (not blitz and t_left >= 1.5 and rvx >= 5.5 and sadv >= 1.2 and psep >= 2.8) else ""))
         epa += {"HOT ROUTE!": 0.55, "QUICK THROW!": 0.40, "HOLD FOR DEEP!": 0.35}.get(act, 0.0)
-        recs.append(dict(id=int(r["nflId"]), jersey=int(r["jerseyNumber"]), pos=str(r["position"]), sep=sep, status="OPEN" if psep >= 3 else ("WINDOW" if psep >= 1.5 else "COVERED"), epa=epa, c=c, act=act, ttype=ttype))
+        recs.append(dict(id=int(r["nflId"]), jersey=int(r["jerseyNumber"]), pos=str(r["position"]), sep=sep, mph=round(rs * 2.045, 1), status="OPEN" if psep >= 3 else ("WINDOW" if psep >= 1.5 else "COVERED"), epa=epa, c=c, act=act, ttype=ttype))
     recs.sort(key=lambda x: x["epa"], reverse=True)
     pk["no_open"] = (f"SCRAMBLE (+{pk['scr_yds']:.1f}yd)" if pk["scr_xy"] else ("THROW IT AWAY!" if sack_p >= 0.5 or t_left <= 1.3 else "EXTEND PLAY")) if (elapsed >= 2 and not ball_out and not any(r["sep"] >= 2.2 and r["c"] >= 0.55 for r in recs)) else ""
     return pk, cov_p, recs
@@ -184,7 +210,7 @@ def main():
     cap = cv2.VideoCapture(str(ddir / "train" / f"{args.game_play}_Sideline.mp4"))
     vfs = list(range(300, int(round(300 + args.max_steps * 5.994)) + 1, 2))
     best_vf = min(vfs, key=lambda v: abs(v - int(round(300 + (best[1] if best else 15) * 5.994))))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 300); cur, sm_box, frames = 300, {}, []
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 300); cur, sm_box, trails, frames = 300, {}, {}, []
 
     for vf in vfs:
         while cur < vf: cap.grab(); cur += 1
@@ -219,8 +245,9 @@ def main():
                 if r["id"] not in bmap: continue
                 rl, rt, rw, rh = bmap[r["id"]]; cx, cy, sc = rl + rw // 2, rt + rh // 2, BGR[r["status"]]
                 if i == 0:
-                    if qb_pt:
-                        ov = img.copy(); cv2.line(ov, qb_pt, (cx, cy), sc, 6, cv2.LINE_AA); cv2.addWeighted(ov, 0.22, img, 0.78, 0, img); cv2.line(img, qb_pt, (cx, cy), sc, 2, cv2.LINE_AA)
+                    trails.setdefault(r["id"], []).append((cx, cy + rh))
+                    _route_trail(img, trails[r["id"]][-16:], sc)
+                    if qb_pt: _curved_pass_arc(img, qb_pt, (cx, cy), sc, r["ttype"])
                     cv2.circle(img, (cx, cy), 22, sc, 2, cv2.LINE_AA); top_info = (cx, cy, r, (sc[2], sc[1], sc[0], 255))
                 else: cv2.circle(img, (cx, cy), 14, sc, 1, cv2.LINE_AA)
 
@@ -229,8 +256,8 @@ def main():
         pil.paste(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA"), (0, hh))
 
         if top_info:
-            cx, cy, r, col = top_info; txt = f"#{r['jersey']} {r['pos']} • {r['ttype']} • {int(r['c']*100)}% • EPA {r['epa']:+.2f}" + (f" • {r['act']}" if r["act"] else "")
-            pw = min(vw - 28, max(280, len(txt) * 8 + 20)); px, py = max(14, min(vw - pw - 14, cx - pw // 2)), max(hh + 8, cy + hh - 54)
+            cx, cy, r, col = top_info; txt = f"#{r['jersey']} {r['pos']} • {r['ttype']} • {r['sep']:.1f}yd • {r['mph']:.1f}mph • {int(r['c']*100)}%" + (f" • {r['act']}" if r["act"] else "")
+            pw = min(vw - 28, max(310, len(txt) * 8 + 20)); px, py = max(14, min(vw - pw - 14, cx - pw // 2)), max(hh + 8, cy + hh - 54)
             _glass(pil, (px, py, px + pw, py + 30), 15, (12, 18, 28, 185), (*col[:3], 180)); ImageDraw.Draw(pil).text((px + 14, py + 6), txt, font=F_SM, fill=col)
         if fr_pos:
             fx, fy = fr_pos[0], fr_pos[1] + hh
