@@ -31,10 +31,40 @@ def _glass(img, box, r=16, tint=(20, 26, 40, 210), bdr=(255, 255, 255, 80)):
     img.paste(Image.alpha_composite(img.crop(box).filter(ImageFilter.GaussianBlur(14)), ov), (x1, y1), m)
 
 
-def _brackets(img, x1, y1, x2, y2, col, th=1, cl=7):
-    for a, b in [((x1, y1), (x1 + cl, y1)), ((x1, y1), (x1, y1 + cl)), ((x2, y1), (x2 - cl, y1)), ((x2, y1), (x2, y1 + cl)),
-                 ((x1, y2), (x1 + cl, y2)), ((x1, y2), (x1, y2 - cl)), ((x2, y2), (x2 - cl, y2)), ((x2, y2), (x2, y2 - cl))]:
-        cv2.line(img, a, b, col, th, cv2.LINE_AA)
+def _ground_ellipse(img, pt, rx, ry, col, fill_alpha=0.22, th=2):
+    """Draw a sleek flat 3D-perspective broadcast halo under a player's feet."""
+    ov = img.copy()
+    cv2.ellipse(ov, pt, (rx, ry), 0, 0, 360, col, -1, cv2.LINE_AA)
+    cv2.addWeighted(ov, fill_alpha, img, 1.0 - fill_alpha, 0, img)
+    cv2.ellipse(img, pt, (rx, ry), 0, 0, 360, col, th, cv2.LINE_AA)
+
+
+def _curved_pass_arc(img, p0, p2, col, throw_type="BULLET"):
+    """Draw a glowing quadratic Bezier pass trajectory arc (high for LOB, tight laser for BULLET)."""
+    dist = float(np.hypot(p2[0] - p0[0], p2[1] - p0[1]))
+    if dist < 10: return
+    lift = dist * (0.30 if throw_type == "LOB" else (0.18 if throw_type == "TOUCH" else 0.08))
+    p1 = ((p0[0] + p2[0]) / 2.0, min(p0[1], p2[1]) - lift)
+    ts = np.linspace(0.0, 1.0, 28)
+    pts = np.array([[(1 - t)**2 * p0[0] + 2 * (1 - t) * t * p1[0] + t**2 * p2[0],
+                     (1 - t)**2 * p0[1] + 2 * (1 - t) * t * p1[1] + t**2 * p2[1]] for t in ts], dtype=np.int32)
+    ov = img.copy()
+    cv2.polylines(ov, [pts], False, col, 7, cv2.LINE_AA)
+    cv2.addWeighted(ov, 0.25, img, 0.75, 0, img)
+    # Dashed glowing inner arc
+    for k in range(0, len(pts) - 1, 2):
+        cv2.line(img, tuple(pts[k]), tuple(pts[k + 1]), col, 2, cv2.LINE_AA)
+
+
+def _route_trail(img, trail_pts, col):
+    """Draw a fading broadcast comet trail behind a receiver's feet."""
+    n = len(trail_pts)
+    if n < 2: return
+    ov = img.copy()
+    for k in range(1, n):
+        th = max(1, int(4 * k / n))
+        cv2.line(ov, trail_pts[k - 1], trail_pts[k], col, th, cv2.LINE_AA)
+    cv2.addWeighted(ov, 0.48, img, 0.52, 0, img)
 
 
 def analyze_step(fdf, los, elapsed, model, dev, down=1, ytg=10.0, clock=600.0, sdiff=0):
@@ -184,14 +214,13 @@ def main():
     cap = cv2.VideoCapture(str(ddir / "train" / f"{args.game_play}_Sideline.mp4"))
     vfs = list(range(300, int(round(300 + args.max_steps * 5.994)) + 1, 2))
     best_vf = min(vfs, key=lambda v: abs(v - int(round(300 + (best[1] if best else 15) * 5.994))))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 300); cur, sm_box, frames = 300, {}, []
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 300); cur, sm_box, trails, frames = 300, {}, {}, []
 
     for vf in vfs:
         while cur < vf: cap.grab(); cur += 1
         ok, img = cap.read(); cur += 1
         if not ok: break
         st = min(steps, key=lambda s: abs(s - int(round((vf - 300) / 5.994)))); pk, cov, recs = cache[st]
-        off_ids = set(tr[(tr["frameId"] == st) & (tr["club"] == "Offense")]["nflId"].astype(int))
         hdf = next((h_by_f[vf + o] for o in (0, 1, -1, 2, -2) if (vf + o) in h_by_f), None)
         bmap = {}
         if hdf is not None:
@@ -199,69 +228,90 @@ def main():
                 pid, raw = int(hr["nfl_player_id"]), np.array([float(hr["left"]), float(hr["top"]), float(hr["width"]), float(hr["height"])])
                 sm_box[pid] = 0.55 * raw + 0.45 * sm_box.get(pid, raw); bmap[pid] = tuple(int(v) for v in sm_box[pid])
 
+        # Helper: feet position on the turf (bottom of expanded player body)
+        def feet_pt(pid):
+            l, t, w, h = bmap[pid]
+            return (l + w // 2, min(img.shape[0] - 4, t + int(h * 2.4)))
+
+        # 1. Ground ellipse under QB & Free Rusher (zero cluttered boxes on non-key players!)
+        qb_feet = feet_pt(pk["qb_id"]) if pk["qb_id"] in bmap else None
+        qb_head = (bmap[pk["qb_id"]][0] + bmap[pk["qb_id"]][2] // 2, bmap[pk["qb_id"]][1] + bmap[pk["qb_id"]][3] // 2) if pk["qb_id"] in bmap else None
+        if qb_feet:
+            _ground_ellipse(img, qb_feet, 20, 8, (255, 205, 80), fill_alpha=0.25, th=2)
+
         fr_pos = None
-        for pid, (l, t, w, h) in bmap.items():
-            x1, y1, x2, y2 = l - 5, t - 3, l + w + 5, t + int(h * 2.5)
-            if pid == pk["rusher_id"] and pk["slipped"]: _brackets(img, x1, y1, x2, y2, (60, 70, 255), 3, 10); fr_pos = (x1, y1)
-            else: _brackets(img, x1, y1, x2, y2, (245, 195, 85) if pid in off_ids else (115, 120, 240))
+        if pk["slipped"] and pk["rusher_id"] in bmap:
+            rf = feet_pt(pk["rusher_id"])
+            _ground_ellipse(img, rf, 20, 8, (60, 70, 255), fill_alpha=0.32, th=3)
+            if qb_feet: cv2.arrowedLine(img, rf, qb_feet, (60, 70, 255), 2, cv2.LINE_AA, tipLength=0.20)
+            fr_pos = (bmap[pk["rusher_id"]][0], bmap[pk["rusher_id"]][1])
 
-        qb_pt = (bmap[pk["qb_id"]][0] + bmap[pk["qb_id"]][2] // 2, bmap[pk["qb_id"]][1] + bmap[pk["qb_id"]][3] // 2) if pk["qb_id"] in bmap else None
-        if qb_pt:
-            cv2.circle(img, qb_pt, 20, (255, 205, 80), 2, cv2.LINE_AA)
-            if pk["slipped"] and pk["rusher_id"] in bmap:
-                rl, rt, rw, rh = bmap[pk["rusher_id"]]; cv2.arrowedLine(img, (rl + rw // 2, rt + rh // 2), qb_pt, (60, 70, 255), 3, cv2.LINE_AA, tipLength=0.22)
-
+        # 2. Ground ellipses, fading comet trail, & curved Bezier pass arc for key receivers
         top_info = None
         if pk["is_run"] and pk["run_info"] and pk["run_info"]["id"] in bmap:
-            rl, rt, rw, rh = bmap[pk["run_info"]["id"]]; cv2.circle(img, (rl + rw // 2, rt + rh // 2), 22, (65, 215, 255), 3, cv2.LINE_AA)
+            cf = feet_pt(pk["run_info"]["id"])
+            trails.setdefault(pk["run_info"]["id"], []).append(cf)
+            _route_trail(img, trails[pk["run_info"]["id"]][-16:], (65, 215, 255))
+            _ground_ellipse(img, cf, 22, 9, (65, 215, 255), fill_alpha=0.30, th=3)
         elif not pk["is_run"]:
-            for i, r in enumerate(recs):
+            for i, r in enumerate(recs[:3]):
                 if r["id"] not in bmap: continue
-                rl, rt, rw, rh = bmap[r["id"]]; cx, cy, sc = rl + rw // 2, rt + rh // 2, BGR[r["status"]]
+                rf, sc = feet_pt(r["id"]), BGR[r["status"]]
+                trails.setdefault(r["id"], []).append(rf)
                 if i == 0:
-                    if qb_pt:
-                        ov = img.copy(); cv2.line(ov, qb_pt, (cx, cy), sc, 6, cv2.LINE_AA); cv2.addWeighted(ov, 0.22, img, 0.78, 0, img); cv2.line(img, qb_pt, (cx, cy), sc, 2, cv2.LINE_AA)
-                    cv2.circle(img, (cx, cy), 22, sc, 2, cv2.LINE_AA); top_info = (cx, cy, r, (sc[2], sc[1], sc[0], 255))
-                else: cv2.circle(img, (cx, cy), 14, sc, 1, cv2.LINE_AA)
+                    _route_trail(img, trails[r["id"]][-16:], sc)
+                    if qb_head: _curved_pass_arc(img, qb_head, (rf[0], rf[1] - 18), sc, r["ttype"])
+                    _ground_ellipse(img, rf, 22, 9, sc, fill_alpha=0.32, th=3)
+                    _ground_ellipse(img, rf, 28, 11, sc, fill_alpha=0.0, th=1)
+                    top_info = (rf[0], bmap[r["id"]][1], r, (sc[2], sc[1], sc[0], 255))
+                else:
+                    _ground_ellipse(img, rf, 15, 6, sc, fill_alpha=0.16, th=1)
 
-        vh, vw, hh = img.shape[0], img.shape[1], 100
-        pil = Image.new("RGBA", (vw, vh + hh), (11, 14, 22, 255))
-        pil.paste(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA"), (0, hh))
+        # 3. Single Ultra-Thin Prime-Vision Bottom Broadcast Bar (92% of frame is pure unobstructed football!)
+        vh, vw, bh = img.shape[0], img.shape[1], 68
+        pil = Image.new("RGBA", (vw, vh + bh), (10, 13, 20, 255))
+        pil.paste(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA"), (0, 0))
 
+        # Floating frosted pill above #1 Target & Free Rusher
         if top_info:
-            cx, cy, r, col = top_info; txt = f"#{r['jersey']} {r['pos']} • {r['ttype']} • {int(r['c']*100)}% • EPA {r['epa']:+.2f}" + (f" • {r['act']}" if r["act"] else "")
-            pw = min(vw - 28, max(280, len(txt) * 8 + 20)); px, py = max(14, min(vw - pw - 14, cx - pw // 2)), max(hh + 8, cy + hh - 54)
-            _glass(pil, (px, py, px + pw, py + 30), 15, (12, 18, 28, 185), (*col[:3], 180)); ImageDraw.Draw(pil).text((px + 14, py + 6), txt, font=F_SM, fill=col)
+            cx, ty, r, col = top_info
+            txt = f"#{r['jersey']} {r['pos']}  •  {r['ttype']}  •  {int(r['c']*100)}%  •  {r['epa']:+.2f} EPA"
+            pw = min(vw - 28, max(250, len(txt) * 8 + 16)); px, py = max(14, min(vw - pw - 14, cx - pw // 2)), max(12, ty - 38)
+            _glass(pil, (px, py, px + pw, py + 28), 14, (12, 18, 28, 185), (*col[:3], 185)); ImageDraw.Draw(pil).text((px + 12, py + 5), txt, font=F_SM, fill=col)
         if fr_pos:
-            fx, fy = fr_pos[0], fr_pos[1] + hh
-            _glass(pil, (max(8, fx - 10), max(hh + 4, fy - 28), min(vw - 8, fx + 115), max(hh + 28, fy - 4)), 10, (160, 20, 35, 200), (255, 110, 120, 220))
-            ImageDraw.Draw(pil).text((max(14, fx - 2), max(hh + 8, fy - 24)), "FREE RUSHER!", font=F_XS, fill=(255, 255, 255, 255))
+            fx, fy = fr_pos
+            _glass(pil, (max(8, fx - 10), max(8, fy - 28), min(vw - 8, fx + 112), max(32, fy - 4)), 10, (165, 22, 36, 205), (255, 115, 125, 220))
+            ImageDraw.Draw(pil).text((max(14, fx - 2), max(12, fy - 24)), "FREE RUSHER!", font=F_XS, fill=(255, 255, 255, 255))
 
-        # 3 Glass Header Cards
-        _glass(pil, (16, 10, 360, 90), 16, bdr=(110, 210, 255, 120)); d = ImageDraw.Draw(pil); d.text((32, 18), "QB VISION  •  PYTORCH TRANSFORMER", font=F_XS, fill=(160, 180, 210, 230))
+        # Ultra-thin bottom broadcast bar
+        _glass(pil, (12, vh + 8, vw - 12, vh + bh - 8), 14, (18, 24, 36, 235), (255, 255, 255, 65))
+        d = ImageDraw.Draw(pil)
+        # Left: Coverage / Blitz
         title = f"PRE-SNAP: {pre_cov[0]}" if (st <= 4 and pre_cov) else (f"RUN PLAY • +{pk['run_info']['pred_gain']} YDS" if (pk["is_run"] and pk["run_info"]) else (pk["blitz"] or pk["disguise"] or f"{cov[0]} ({cov[1]*100:.0f}%)"))
-        tcol = (255, 95, 110, 255) if pk["blitz"] else ((255, 200, 75, 255) if (pk["is_run"] or pk["disguise"]) else (115, 225, 255, 255))
-        d.text((32, 36), title, font=F_MD, fill=tcol); d.text((32, 64), f"{cov[0]} ({cov[1]*100:.0f}%)  •  T+{st/10:.1f}s", font=F_XS, fill=(170, 190, 215, 220))
+        tcol = (255, 95, 110, 255) if pk["blitz"] else ((255, 205, 75, 255) if (pk["is_run"] or pk["disguise"]) else (115, 225, 255, 255))
+        d.text((28, vh + 14), "QB VISION  •  PRIME AI", font=F_XS, fill=(145, 165, 195, 220))
+        d.text((28, vh + 30), f"{title}   •   T+{st/10:.1f}s", font=F_SM, fill=tcol)
 
+        # Center: Pocket & Learned Sack Risk Pill
         pc = (115, 225, 255) if pk["ball_out"] else ((110, 245, 145) if pk["level"] == "CLEAN" else ((255, 210, 75) if pk["level"] == "CLOSING" else (255, 95, 105)))
-        _glass(pil, (376, 10, 730, 90), 16, bdr=(*pc, 130)); d = ImageDraw.Draw(pil)
-        d.text((394, 18), "BALL RELEASED • SACK RISK 0%" if pk["ball_out"] else f"POCKET {pk['elapsed']:.1f}s • SACK RISK {pk['sack_p']*100:.0f}%", font=F_SM, fill=(*pc, 255))
-        d.rounded_rectangle((394, 44, 710, 56), 6, fill=(255, 255, 255, 32)); d.rounded_rectangle((394, 44, 394 + max(12, int(316 * np.clip(pk["t_left"] / 3.5, 0, 1))), 56), 6, fill=(*pc, 235))
-        d.text((394, 64), pk["no_open"] or (f"ALERT: {pk['blitz']}" if pk["blitz"] else f"Est. Time Left: {pk['t_left']:.1f}s • {pk['level']}"), font=F_XS, fill=(255, 110, 120, 255) if (pk["blitz"] or pk["no_open"]) else (195, 210, 225, 225))
+        d.text((430, vh + 14), "BALL RELEASED  •  SACK RISK 0%" if pk["ball_out"] else f"POCKET {pk['elapsed']:.1f}s  •  SACK RISK {pk['sack_p']*100:.0f}%  ({pk['level']})", font=F_XS, fill=(*pc, 255))
+        d.rounded_rectangle((430, vh + 36, 760, vh + 46), 5, fill=(255, 255, 255, 30))
+        d.rounded_rectangle((430, vh + 36, 430 + max(10, int(330 * np.clip(pk["t_left"] / 3.5, 0, 1))), vh + 46), 5, fill=(*pc, 235))
 
-        _glass(pil, (746, 10, vw - 16, 90), 16); d = ImageDraw.Draw(pil); d.text((764, 16), "BEST TARGETS  (CATCH % • VALUE • CALL)", font=F_XS, fill=(160, 180, 210, 230))
-        for i, r in enumerate(recs[:3]):
-            sc, yr = BGR[r["status"]], 35 + i * 17; d.ellipse((764, yr + 4, 772, yr + 12), fill=(sc[2], sc[1], sc[0], 255))
-            d.text((780, yr), f"#{r['jersey']:<2d} {r['pos']:<2s} • {int(r['c']*100):2d}% Catch • {r['epa']:+.2f} EPA • {r['act'] or r['ttype']}", font=F_XS, fill=(240, 246, 255, 245) if i == 0 else (190, 205, 220, 220))
+        # Right: #1 Target or Post-Play QB Grade
+        if qb_grade and vf >= vfs[-min(len(vfs), 35)]:
+            d.text((800, vh + 14), "POST-PLAY VERDICT", font=F_XS, fill=(145, 165, 195, 220))
+            d.text((800, vh + 30), qb_grade[:52], font=F_SM, fill=(130, 255, 165, 255) if qb_ok else (255, 125, 135, 255))
+        elif recs and not pk["is_run"]:
+            r0 = recs[0]; sc0 = BGR[r0["status"]]
+            d.text((800, vh + 14), "OPTIMAL TARGET", font=F_XS, fill=(145, 165, 195, 220))
+            d.text((800, vh + 30), f"#{r0['jersey']} {r0['pos']}  •  {r0['ttype']}  •  {int(r0['c']*100)}% Catch  •  {r0['epa']:+.2f} EPA", font=F_SM, fill=(sc0[2], sc0[1], sc0[0], 255))
 
         if vf == best_vf and best and not pk["is_run"]:
             bp, (b_epa, b_st, b_r) = pil.copy(), best
-            _glass(bp, (16, vh + hh - 64, vw - 16, vh + hh - 14), 18, (12, 42, 28, 195), (110, 245, 145, 190))
-            ImageDraw.Draw(bp).text((36, vh + hh - 50), f"OPTIMAL THROW (T+{b_st/10:.1f}s) • {b_r['ttype']} TO #{b_r['jersey']} {b_r['pos']} • EPA {b_epa:+.2f} • {int(b_r['c']*100)}% CATCH", font=F_MD, fill=(130, 255, 165, 255))
+            _glass(bp, (16, 14, vw - 16, 60), 16, (12, 42, 28, 195), (110, 245, 145, 190))
+            ImageDraw.Draw(bp).text((34, 26), f"OPTIMAL THROW (T+{b_st/10:.1f}s)  •  {b_r['ttype']} TO #{b_r['jersey']} {b_r['pos']}  •  EPA {b_epa:+.2f}  •  {int(b_r['c']*100)}% CATCH", font=F_MD, fill=(130, 255, 165, 255))
             Path(args.out_dir).mkdir(parents=True, exist_ok=True); bp.convert("RGB").save(str(Path(args.out_dir) / f"ar_{args.game_play}_best_throw.png"))
-        if qb_grade and vf >= vfs[-min(len(vfs), 35)]:
-            _glass(pil, (16, vh + hh - 64, vw - 16, vh + hh - 14), 18, (12, 46, 30, 205) if qb_ok else (56, 20, 24, 205), (110, 245, 145, 200) if qb_ok else (255, 105, 115, 200))
-            ImageDraw.Draw(pil).text((36, vh + hh - 50), qb_grade, font=F_MD, fill=(135, 255, 170, 255) if qb_ok else (255, 130, 140, 255))
         frames.append(pil.convert("RGB"))
 
     cap.release()
