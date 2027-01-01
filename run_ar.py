@@ -53,16 +53,6 @@ def _curved_pass_arc(img, p0, p2, col, throw_type="BULLET"):
         cv2.line(img, tuple(pts[k]), tuple(pts[k + 1]), col, 2, cv2.LINE_AA)
 
 
-def _route_trail(img, trail_pts, col):
-    """Fading broadcast comet trail behind the #1 receiver."""
-    n = len(trail_pts)
-    if n < 2: return
-    ov = img.copy()
-    for k in range(1, n):
-        cv2.line(ov, trail_pts[k - 1], trail_pts[k], col, max(1, int(4 * k / n)), cv2.LINE_AA)
-    cv2.addWeighted(ov, 0.50, img, 0.50, 0, img)
-
-
 def analyze_step(fdf, los, elapsed, model, dev, down=1, ytg=10.0, clock=600.0, sdiff=0):
     off, dfn = fdf[fdf["club"] == "Offense"], fdf[fdf["club"] != "Offense"]
     qb = off[off["position"] == "QB"]
@@ -245,8 +235,6 @@ def main():
                 if r["id"] not in bmap: continue
                 rl, rt, rw, rh = bmap[r["id"]]; cx, cy, sc = rl + rw // 2, rt + rh // 2, BGR[r["status"]]
                 if i == 0:
-                    trails.setdefault(r["id"], []).append((cx, cy + rh))
-                    _route_trail(img, trails[r["id"]][-16:], sc)
                     if qb_pt: _curved_pass_arc(img, qb_pt, (cx, cy), sc, r["ttype"])
                     cv2.circle(img, (cx, cy), 22, sc, 2, cv2.LINE_AA); top_info = (cx, cy, r, (sc[2], sc[1], sc[0], 255))
                 else: cv2.circle(img, (cx, cy), 14, sc, 1, cv2.LINE_AA)
@@ -256,8 +244,8 @@ def main():
         pil.paste(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA"), (0, hh))
 
         if top_info:
-            cx, cy, r, col = top_info; txt = f"#{r['jersey']} {r['pos']} • {r['ttype']} • {r['sep']:.1f}yd • {r['mph']:.1f}mph • {int(r['c']*100)}%" + (f" • {r['act']}" if r["act"] else "")
-            pw = min(vw - 28, max(310, len(txt) * 8 + 20)); px, py = max(14, min(vw - pw - 14, cx - pw // 2)), max(hh + 8, cy + hh - 54)
+            cx, cy, r, col = top_info; txt = f"#{r['jersey']} {r['pos']} • {r['ttype']} • {int(r['c']*100)}% • EPA {r['epa']:+.2f}" + (f" • {r['act']}" if r["act"] else "")
+            pw = min(vw - 28, max(280, len(txt) * 8 + 20)); px, py = max(14, min(vw - pw - 14, cx - pw // 2)), max(hh + 8, cy + hh - 54)
             _glass(pil, (px, py, px + pw, py + 30), 15, (12, 18, 28, 185), (*col[:3], 180)); ImageDraw.Draw(pil).text((px + 14, py + 6), txt, font=F_SM, fill=col)
         if fr_pos:
             fx, fy = fr_pos[0], fr_pos[1] + hh
