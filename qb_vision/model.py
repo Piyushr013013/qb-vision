@@ -52,11 +52,12 @@ def situational_epa(rx, ry, los, sep, probs, down=1, ytg=10.0, clock=600.0, scor
         inter, c = min(0.45, inter + 0.14 * t * min(1.5, air / 15)), max(0.05, c * (1 - 0.35 * t))
         inc = max(0.05, 1 - c - inter); s = c + inc + inter; c, inc, inter = c / s, inc / s, inter / s
     trail, lead = (clock <= 120 and score_diff < 0), (clock <= 180 and score_diff > 0)
-    agg = 1.35 if trail else (0.75 if lead else 1.0)
-    r_c = (4.8 + min(1.5, (110 - los) * 0.02)) if rx >= 110 else (
+    need_td = (clock <= 60 and -8 <= score_diff <= -4)  # FG won't tie/win -> MUST score a TD!
+    agg = 1.65 if need_td else (1.35 if trail else (0.75 if lead else 1.0))
+    r_c = (4.8 + (2.5 if need_td else 0.0) + min(1.5, (110 - los) * 0.02)) if rx >= 110 else (
         0.08 + 0.065 * (rx - los) * agg + 0.45 * max(0, (20 - max(0, 110 - rx)) / 20)
         + ({1: 0.55, 2: 0.85, 3: 1.55, 4: 2.2}.get(down, 0.85) if rx >= min(110, los + ytg) else 0)
-        + ((0.35 if min(ry, 53.3 - ry) <= 6 and air >= 4 else (-0.45 if air < 5 else 0)) if trail else 0)
+        + ((0.35 if min(ry, 53.3 - ry) <= 6 and air >= 4 else (-0.65 if need_td else (-0.45 if air < 5 else 0))) if trail else 0)
     )
     r_i = {1: -0.35, 2: -0.55, 3: -1.25, 4: -2.4}.get(down, -0.5)
     r_int = (-5.3 if los < 50 else -4.5) * (1.35 if lead else 1.0)
