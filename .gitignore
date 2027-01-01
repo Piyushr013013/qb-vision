@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+datasets/
+runs/
+runs_cv/
+yolo11n.pt
+.DS_Store
+output/*
+!output/ar_58491_000084_HD.webp
+!output/ar_58491_000084_best_throw.png
