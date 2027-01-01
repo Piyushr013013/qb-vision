@@ -233,7 +233,12 @@ def main():
             l, t, w, h = bmap[pid]
             return (l + w // 2, min(img.shape[0] - 4, t + int(h * 2.4)))
 
-        # 1. Ground ellipse under QB & Free Rusher (zero cluttered boxes on non-key players!)
+        # 1. Ground ellipses under EVERY player on the field (soft gold=Offense, soft red=Defense, bright=QB/Free Rusher)
+        off_ids = set(tr[(tr["frameId"] == st) & (tr["club"] == "Offense")]["nflId"].astype(int))
+        for pid in bmap:
+            if pid in (pk["qb_id"], pk["rusher_id"]): continue
+            _ground_ellipse(img, feet_pt(pid), 14, 5, (245, 195, 85) if pid in off_ids else (115, 120, 240), fill_alpha=0.14, th=1)
+
         qb_feet = feet_pt(pk["qb_id"]) if pk["qb_id"] in bmap else None
         qb_head = (bmap[pk["qb_id"]][0] + bmap[pk["qb_id"]][2] // 2, bmap[pk["qb_id"]][1] + bmap[pk["qb_id"]][3] // 2) if pk["qb_id"] in bmap else None
         if qb_feet:
