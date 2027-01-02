@@ -48,7 +48,12 @@ def main():
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = QBTransformer().to(dev); model.load_state_dict(torch.load(args.weights, map_location=dev, weights_only=False)["state_dict"]); model.eval()
-    det = YOLO("models/football_yolo11.pt" if Path("models/football_yolo11.pt").exists() else "yolo11n.pt")
+    use_15c = Path("models/football_yolo11s_15class.pt").exists()
+    use_3c = Path("models/football_yolo11s_qb_ref.pt").exists()
+    use_ref = Path("models/football_yolo11s_ref.pt").exists()
+    det = YOLO("models/football_yolo11s_15class.pt" if use_15c else ("models/football_yolo11s_qb_ref.pt" if use_3c else ("models/football_yolo11s_ref.pt" if use_ref else ("models/football_yolo11.pt" if Path("models/football_yolo11.pt").exists() else "yolo11n.pt"))))
+    POS15 = {0: "C", 1: "CB", 2: "DE", 3: "DT", 4: "FB", 5: "LB", 6: "OG", 7: "OT", 8: "QB", 9: "RB", 10: "REF", 11: "FS", 12: "TE", 13: "WR", 14: "WR"}
+    DEF15 = {1, 2, 3, 5, 11}
 
     cap = cv2.VideoCapture(args.video)
     fps, vw, vh = cap.get(cv2.CAP_PROP_FPS) or 30.0, int(cap.get(3)), int(cap.get(4))
@@ -56,20 +61,41 @@ def main():
     cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(args.start_sec * fps)))
 
     svm, prev_xy, sm_box, ema_cov, ema_epa, locked, best, frames = None, {}, {}, None, {}, None, None, []
-    qb_tid, qb_px, los_x, off_left, snap_i, snap_n, off_t, def_t = None, None, 50.0, True, None, 0, set(), set()
+    qb_tid, qb_px, los_x, off_left, snap_i, snap_n, off_t, def_t, qb_votes = None, None, 50.0, True, None, 0, set(), set(), {}
 
     for idx in range(n_f):
         ok, img = cap.read()
         if not ok: break
         for _ in range(step_f - 1): cap.grab()
 
-        res = det.track(img, classes=[0, 1], conf=0.14, imgsz=960, persist=True, verbose=False, device=0 if dev.type == "cuda" else "cpu")[0]
+        det_cls = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14] if use_15c else ([0, 1] if use_3c else ([0] if use_ref else [0, 1]))
+        res = det.track(img, classes=det_cls, conf=0.22 if (use_15c or use_3c or use_ref) else 0.14, imgsz=960, persist=True, verbose=False, device=0 if dev.type == "cuda" else "cpu")[0]
         boxes = res.boxes.xyxy.cpu().numpy() if (res.boxes is not None and res.boxes.id is not None) else np.empty((0, 4))
         tids = res.boxes.id.int().cpu().numpy() if (res.boxes is not None and res.boxes.id is not None) else np.empty((0,), int)
+        clss = res.boxes.cls.int().cpu().numpy() if (res.boxes is not None and res.boxes.id is not None) else np.empty((0,), int)
+        confs = res.boxes.conf.cpu().numpy() if (res.boxes is not None and res.boxes.id is not None) else np.empty((0,), float)
         yt, yb = _field_y(img); keep = [i for i, b in enumerate(boxes) if _valid_player(img, b, yt, yb)]
-        boxes, tids = boxes[keep], tids[keep]
-
-        if svm is None and len(boxes) >= 10:
+        boxes, tids, clss, confs = boxes[keep], tids[keep], clss[keep], confs[keep]
+        if use_15c and len(boxes):
+            # Accumulate positive QB confidence per track ID (never bury QB from early pre-snap RB frames)
+            for i in range(len(boxes)):
+                t_i = int(tids[i])
+                if clss[i] == 8 and confs[i] >= 0.25:
+                    qb_votes[t_i] = qb_votes.get(t_i, 0.0) + float(confs[i])
+            active_qb = [(t, qb_votes.get(int(t), 0.0)) for t in tids if qb_votes.get(int(t), 0.0) > 0.25]
+            if active_qb:
+                qb_tid = int(max(active_qb, key=lambda x: x[1])[0])
+            # Use detected Center (cls == 0) + OL to set exact pre-snap LOS
+            if snap_i is None:
+                c_hits = [i for i in range(len(boxes)) if clss[i] in (0, 6, 7)]
+                d_hits = [i for i in range(len(boxes)) if clss[i] in DEF15]
+                if c_hits and d_hits:
+                    ox = float(np.median([(boxes[i][0] + boxes[i][2]) / 2 for i in c_hits]))
+                    dx = float(np.median([(boxes[i][0] + boxes[i][2]) / 2 for i in d_hits]))
+                    off_left = bool(ox < dx)
+                    los_x = 20 + (ox / vw if off_left else 1 - ox / vw) * 60
+        # Lock QB pre-snap as the offensive player directly behind the middle LOS bundle (fallback when not using 15-class)
+        if not use_15c and svm is None and len(boxes) >= 10:
             cxs, cys, hsvs = (boxes[:, 0] + boxes[:, 2]) / 2, (boxes[:, 1] + boxes[:, 3]) / 2, np.stack([_hsv(img, b) for b in boxes])
             km = KMeans(2, n_init=10, random_state=42).fit(hsvs)
             c0, c1 = cxs[km.labels_ == 0], cxs[km.labels_ == 1]
@@ -78,23 +104,39 @@ def main():
             mx = float((np.mean(cxs[yl == 1]) + np.mean(cxs[yl == 0])) / 2)
             svm = LinearSVC(C=1.0, max_iter=2000).fit(hsvs, yl)
             los_x = 20 + (mx / vw if off_left else 1 - mx / vw) * 60
-            oi = [i for i in range(len(boxes)) if yl[i] == 1]
+            # Find the dense middle bundle (OL/DL cluster near LOS)
+            bundle = [i for i in range(len(boxes)) if abs(cxs[i] - mx) <= 0.14 * vw]
+            by = float(np.median(cys[bundle])) if len(bundle) >= 4 else float(np.median(cys))
+            bx = float(np.median(cxs[bundle])) if len(bundle) >= 4 else mx
+            # Candidates: offensive players strictly behind the middle bundle
+            oi = [i for i in range(len(boxes)) if yl[i] == 1 and ((cxs[i] < bx - 0.015 * vw) if off_left else (cxs[i] > bx + 0.015 * vw))]
+            if not oi:
+                oi = [i for i in range(len(boxes)) if yl[i] == 1]
             if oi:
-                my = float(np.median(cys[oi]))
-                qi = min(oi, key=lambda i: ((cxs[i] - mx) if off_left else (mx - cxs[i])) + 1.4 * abs(cys[i] - my))
+                # Score: strongly prefer closest to bundle's vertical center (by), right behind the bundle (not way out wide or deep RB)
+                def _qb_score(i):
+                    dy = abs(cys[i] - by) / vh
+                    dx = abs(cxs[i] - bx) / vw
+                    bonus = -0.06 if (use_3c and clss[i] == 1 and confs[i] >= 0.30) else 0.0
+                    return 3.5 * dy + abs(dx - 0.06) + bonus
+                qi = min(oi, key=_qb_score)
                 qb_tid, qb_px = int(tids[qi]), (float(cxs[qi]), float(cys[qi]))
 
-        rows, bmap = [], {}
-        for b, tid in zip(boxes, tids):
-            tid = int(tid); sm_box[tid] = 0.55 * b + 0.45 * sm_box.get(tid, b)
+        rows, bmap, vx_map = [], {}, {}
+        for b, tid, c_id in zip(boxes, tids, clss):
+            tid, c_id = int(tid), int(c_id); sm_box[tid] = 0.55 * b + 0.45 * sm_box.get(tid, b)
             x1, y1, x2, y2 = [int(v) for v in sm_box[tid]]; bmap[tid] = (x1, y1, x2 - x1, y2 - y1)
             cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
             fx, fy = 20 + (cx / vw if off_left else 1 - cx / vw) * 60, (1 - cy / vh) * 53.3
-            px0, py0 = prev_xy.get(tid, (fx, fy)); vx, vy = (fx - px0) / dt, (fy - py0) / dt; prev_xy[tid] = (fx, fy)
+            px0, py0 = prev_xy.get(tid, (fx, fy)); vx, vy = (fx - px0) / dt, (fy - py0) / dt; prev_xy[tid] = (fx, fy); vx_map[tid] = vx
             spd, ang = float(np.clip(np.hypot(vx, vy), 0, 10.5)), float((np.rad2deg(np.arctan2(vx, vy)) + 360) % 360) if np.hypot(vx, vy) > 0.3 else 90.0
-            club = "Offense" if (tid == qb_tid or tid in off_t) else ("Defense" if tid in def_t else ("Offense" if (svm and int(svm.predict(_hsv(img, b).reshape(1, -1))[0]) == 1) else "Defense"))
-            if svm and tid != qb_tid: (off_t if club == "Offense" else def_t).add(tid)
-            pos = "QB" if tid == qb_tid else (("OL" if abs(fx - los_x) <= 3.5 and abs(fy - 26.65) <= 4 and spd < 3 else "WR") if club == "Offense" else ("CB" if abs(fy - 26.65) >= 7.5 or fx > los_x + 6 else "LB"))
+            if use_15c:
+                club = "Offense" if (tid == qb_tid or c_id not in DEF15) else "Defense"
+                pos = "QB" if tid == qb_tid else POS15.get(c_id, "WR" if club == "Offense" else "LB")
+            else:
+                club = "Offense" if (tid == qb_tid or tid in off_t) else ("Defense" if tid in def_t else ("Offense" if (svm and int(svm.predict(_hsv(img, b).reshape(1, -1))[0]) == 1) else "Defense"))
+                if svm and tid != qb_tid: (off_t if club == "Offense" else def_t).add(tid)
+                pos = "QB" if tid == qb_tid else (("OL" if abs(fx - los_x) <= 3.5 and abs(fy - 26.65) <= 4 and spd < 3 else "WR") if club == "Offense" else ("CB" if abs(fy - 26.65) >= 7.5 or fx > los_x + 6 else "LB"))
             rows.append(dict(nflId=tid, club=club, position=pos, jerseyNumber=(tid % 99) + 1, x=fx, y=fy, s=spd, a=0.0, dir=ang))
 
         if sum(r["club"] == "Offense" for r in rows) < 3 and len(rows) >= 6:
@@ -108,6 +150,16 @@ def main():
             snap_n = snap_n + 1 if int(((np.hypot(vxs - np.median(vxs), vys - np.median(vys)) >= 2.8) & (np.abs(fdf["x"].to_numpy(float) - los_x) <= 6)).sum()) >= 4 else 0
             if snap_n >= 2: snap_i = idx
         post = snap_i is not None; el = max(0.0, (idx - snap_i) * dt) if post else 0.0
+        # Post-snap dropback check (fallback only when not using 15-class)
+        if not use_15c and post and el <= 1.2 and len(rows) and qb_tid is not None:
+            cur_qb = next((r for r in rows if r["nflId"] == qb_tid), None)
+            if cur_qb and (vx_map.get(qb_tid, 0.0) > 1.2 or cur_qb["x"] > los_x - 1.5):
+                dropbacks = [r for r in rows if r["club"] == "Offense" and r["nflId"] != qb_tid and r["x"] < los_x - 2.0 and (vx_map.get(r["nflId"], 0.0) < -0.8 or r["x"] < cur_qb["x"] - 1.5)]
+                if dropbacks:
+                    best_qb = min(dropbacks, key=lambda r: r["x"] + 0.5 * vx_map.get(r["nflId"], 0.0))
+                    qb_tid = best_qb["nflId"]
+                    fdf.loc[fdf["position"] == "QB", "position"] = "WR"
+                    fdf.loc[fdf["nflId"] == qb_tid, "position"] = "QB"
         pk, cp, recs = analyze_step(fdf, los_x, el, model, dev) if len(rows) >= 6 else (dict(qb_id=-1, rusher_id=None, t_left=3.5, sack_p=0.0, level="CLEAN", blitz="", slipped=False, ball_out=False, no_open=""), np.ones(6) / 6, [])
         ema_cov = cp if ema_cov is None else 0.3 * cp + 0.7 * ema_cov; ci = int(np.argmax(ema_cov)); cov = (COV_CLASSES[ci].replace("_", " "), float(ema_cov[ci]))
 

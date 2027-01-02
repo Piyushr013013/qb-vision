@@ -4,6 +4,7 @@ from pathlib import Path
 import cv2, numpy as np, pandas as pd, torch
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from qb_vision.model import COV_CLASSES, ELIG_POS, QBTransformer, encode_frame_tokens, situational_epa
+from qb_vision.coach_fsm import CoachFSM
 
 BGR = {"OPEN": (110, 245, 145), "WINDOW": (65, 215, 255), "COVERED": (95, 105, 250)}
 
@@ -122,8 +123,8 @@ def analyze_step(fdf, los, elapsed, model, dev, down=1, ytg=10.0, clock=600.0, s
             ds = np.hypot(dfull[:, 0] - rx, dfull[:, 1] - ry); j = int(np.argmin(ds))
             sep, dx1, dy1, ds1, dd1 = float(ds[j]), dfull[j, 0], dfull[j, 1], dfull[j, 2], np.deg2rad(dfull[j, 3])
             ft = float(np.clip(np.hypot(rx - qx, ry - qy) / 22, 0.35, 1.15))
-            mc = np.hypot((rx + (rvx + rng.normal(0, 1.1, 50)) * ft) - (dx1 + (ds1 * np.sin(dd1) + rng.normal(0, 1.3, 50)) * ft),
-                          (ry + (rvy + rng.normal(0, 1.1, 50)) * ft) - (dy1 + (ds1 * np.cos(dd1) + rng.normal(0, 1.3, 50)) * ft))
+            mc = np.hypot((rx + (rvx + rng.normal(0, 1.1, 2000)) * ft) - (dx1 + (ds1 * np.sin(dd1) + rng.normal(0, 1.3, 2000)) * ft),
+                          (ry + (rvy + rng.normal(0, 1.1, 2000)) * ft) - (dy1 + (ds1 * np.cos(dd1) + rng.normal(0, 1.3, 2000)) * ft))
             psep, mc_open, sadv = float(np.mean(mc)), float(np.mean(mc >= 2.2)), rs - ds1
         else:
             sep, psep, mc_open, sadv = 10.0, 10.0, 1.0, 0.0
@@ -164,9 +165,15 @@ def main():
     los, steps = float(tr[(tr["frameId"] == 0) & (tr["club"] == "Offense")]["x"].max()), sorted(s for s in tr["frameId"].unique() if 0 <= s <= args.max_steps)
     h_by_f = {int(f): g for f, g in hl.groupby("frame")}
 
-    cache, ema, locked, best, pre_cov, ema_cov, run_n, is_run = {}, {}, None, None, None, None, 0, False
+    cache, ema, locked, best, pre_cov, ema_cov, run_n, is_run, fsm = {}, {}, None, None, None, None, 0, False, CoachFSM()
     for st in steps:
-        pk, cp, recs = analyze_step(tr[tr["frameId"] == st], los, st / 10, model, dev, args.down, args.ytg, args.clock, args.score_diff)
+        sf = tr[tr["frameId"] == st]
+        if st == 0:
+            ps = fsm.lock_presnap(sf, los)
+            print(f"[PHASE 1 PRE-SNAP] {ps['width']} | {ps['shell']} (Box:{ps['box']}, {ps['box_matchup']}) | {ps['perim']} | Front: {ps['front']} | Vuln: {ps['vuln']}")
+        pk, cp, recs = analyze_step(sf, los, st / 10, model, dev, args.down, args.ytg, args.clock, args.score_diff)
+        if 1 <= st <= 18: fsm.update_trenches(sf, los, st / 10)
+        if st >= 6: fsm.update_progression(sf, los, recs)
         ema_cov = cp if ema_cov is None else 0.3 * cp + 0.7 * ema_cov
         ci = int(np.argmax(ema_cov)); cov = (COV_CLASSES[ci].replace("_", " "), float(ema_cov[ci]))
         if st == 0: pre_cov = cov; print(f"[PRE-SNAP] {cov[0]} ({cov[1]*100:.0f}%)")
@@ -196,6 +203,12 @@ def main():
             g = "A" if diff < 0.15 else ("B+" if diff < 0.35 else ("C+" if diff < 0.65 else "D"))
             qb_grade, qb_ok = f"QB GRADE: {g} (-{diff:.2f} EPA)  •  Threw #{act[2]} {act[3]} instead of #{b_r['jersey']} {b_r['pos']}", diff < 0.25
         print(f"  -> {qb_grade}")
+    attr = fsm.finalize_attribution(cache[steps[-1]][0], cache[best[1]][2] if best else [])
+    t, p = fsm.trenches, fsm.progression
+    cdef = f"#{p['conflict_def']['jersey']} {p['conflict_def']['pos']}" if p.get("conflict_def") else "None"
+    print(f"[PHASE 2 TRENCHES] {t.get('ol_action','?')} | Rushers:{t.get('n_rush',0)} | {t.get('sim_pressure') or ('STUNT/TWIST' if t.get('stunt') else (t.get('lane') or '1-on-1'))}")
+    print(f"[PHASE 3 CONCEPT ] {p.get('concept','?')} | Conflict Defender: {cdef} | {p.get('wrinkle') or 'Standard'}")
+    print(f"[PHASE 4 VERDICT ] {attr}")
 
     cap = cv2.VideoCapture(str(ddir / "train" / f"{args.game_play}_Sideline.mp4"))
     vfs = list(range(300, int(round(300 + args.max_steps * 5.994)) + 1, 2))
